@@ -76,6 +76,8 @@ pub struct SharkTuneApp {
     exporting: Option<Receiver<Result<PathBuf, SaveError>>>,
     notice: Option<Notice>,
     show_settings: bool,
+    /// When the sound devices were last reopened after a disconnection.
+    last_restart: Option<std::time::Instant>,
 }
 
 fn peak_frames(rate: u32) -> usize {
@@ -136,6 +138,7 @@ impl SharkTuneApp {
             exporting: None,
             notice: None,
             show_settings: false,
+            last_restart: None,
         };
         app.start_engine();
         if let Some(track) = track {
@@ -466,9 +469,19 @@ impl SharkTuneApp {
             .as_ref()
             .is_some_and(|engine| engine.shared.device_lost.load(Ordering::Relaxed))
         {
-            self.engine = None;
-            self.recording = None;
-            self.engine_error = Some(t(T::DeviceLost).to_string());
+            // Windows often recreates a device (a format change, headphones plugged in):
+            // open it again by itself, and only ask if that keeps failing.
+            let recent = self
+                .last_restart
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(5));
+            if recent {
+                self.engine = None;
+                self.recording = None;
+                self.engine_error = Some(t(T::DeviceLost).to_string());
+            } else {
+                self.last_restart = Some(std::time::Instant::now());
+                self.start_engine();
+            }
         }
         self.collect();
         self.push_settings();

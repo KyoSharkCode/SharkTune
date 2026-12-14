@@ -270,6 +270,20 @@ impl Engine {
     }
 }
 
+/// Whether a stream error means the device is gone. Glitches (a late buffer), a refused
+/// real-time priority or a move to a new default device only cost a click: the stream
+/// keeps running.
+fn is_fatal(error: &cpal::Error) -> bool {
+    use cpal::ErrorKind;
+    matches!(
+        error.kind(),
+        ErrorKind::DeviceNotAvailable
+            | ErrorKind::StreamInvalidated
+            | ErrorKind::HostUnavailable
+            | ErrorKind::PermissionDenied
+    )
+}
+
 /// Mixes and converts to the format of the device.
 fn open_output(
     device: &cpal::Device,
@@ -304,7 +318,11 @@ fn open_output(
                     }
                 }
             },
-            move |_| shared.device_lost.store(true, Ordering::Relaxed),
+            move |error: cpal::Error| {
+                if is_fatal(&error) {
+                    shared.device_lost.store(true, Ordering::Relaxed);
+                }
+            },
             None,
         )
     }
@@ -383,7 +401,11 @@ fn open_input(
                 // If the output side is not taking it (it is stopped), it is simply lost.
                 ring.push_slice(&converted);
             },
-            move |_| errors.device_lost.store(true, Ordering::Relaxed),
+            move |error: cpal::Error| {
+                if is_fatal(&error) {
+                    errors.device_lost.store(true, Ordering::Relaxed);
+                }
+            },
             None,
         )
     }
