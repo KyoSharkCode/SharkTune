@@ -1,0 +1,105 @@
+name: Compilación
+
+on:
+  push:
+    branches: [main, "claude/**"]
+    # Una etiqueta vX.Y.Z publica esa versión (GitHub Releases): instalador y .zip.
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  # Las pruebas del núcleo (tono, tonalidad, autotune, mezcla) no necesitan Windows.
+  linux:
+    name: Linux (pruebas)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bibliotecas de sonido (ALSA)
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Tests
+        run: cargo test --release
+
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    permissions:
+      contents: write # publicar la versión (solo con una etiqueta v*)
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about
+
+      - name: Tests
+        run: cargo test --release
+
+      - name: Compilar
+        run: cargo build --release
+
+      # La carpeta que se reparte: el ejecutable y sus textos legales, con las licencias
+      # de las bibliotecas que lleva dentro (cargo about, ver about.toml).
+      - name: Empaquetar
+        shell: pwsh
+        run: |
+          $carpeta = "dist\SharkTune"
+          New-Item -ItemType Directory -Force "$carpeta\licenses" | Out-Null
+          Copy-Item target\release\SharkTune.exe, LICENSE, MARCA.md, PRIVACIDAD.md $carpeta
+          Copy-Item licenses\* "$carpeta\licenses"
+          cargo about generate --fail tools\licencias\crates.hbs -o "$carpeta\licenses\crates-rust.html"
+          if ($LASTEXITCODE -ne 0) { throw "No se pudieron reunir las licencias de las bibliotecas" }
+
+      - name: Subir ejecutable
+        uses: actions/upload-artifact@v4
+        with:
+          name: SharkTune-windows-x64
+          path: dist/SharkTune
+          if-no-files-found: error
+
+      # Versión del proyecto (Cargo.toml). Con una etiqueta, debe coincidir con ella.
+      - name: Versión
+        id: version
+        shell: pwsh
+        run: |
+          $linea = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(\d+\.\d+\.\d+)"' | Select-Object -First 1
+          $version = $linea.Matches[0].Groups[1].Value
+          if ("${{ github.ref_type }}" -eq "tag" -and "${{ github.ref_name }}" -ne "v$version") {
+            throw "La etiqueta ${{ github.ref_name }} no coincide con la versión del proyecto ($version)"
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Instalador
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc /Qp "/DAppVersion=${{ steps.version.outputs.version }}" `
+            "/DSourceDir=${{ github.workspace }}\dist\SharkTune" `
+            "/DOutputDir=${{ github.workspace }}\dist" installer\SharkTune.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup falló ($LASTEXITCODE)" }
+          Compress-Archive -Path dist\SharkTune -DestinationPath "dist\SharkTune-${{ steps.version.outputs.version }}-Windows.zip"
+
+      - name: Subir instalador
+        uses: actions/upload-artifact@v4
+        with:
+          name: SharkTune-instalador
+          path: dist/SharkTune-*-Setup.exe
+          if-no-files-found: error
+
+      # Solo con una etiqueta v*: la versión en GitHub Releases, con sus novedades
+      # (docs/novedades/<versión>.md).
+      - name: Publicar la versión
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          name: SharkTune ${{ steps.version.outputs.version }}
+          body_path: docs/novedades/${{ steps.version.outputs.version }}.md
+          files: |
+            dist/SharkTune-${{ steps.version.outputs.version }}-Setup.exe
+            dist/SharkTune-${{ steps.version.outputs.version }}-Windows.zip
